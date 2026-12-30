@@ -6,6 +6,17 @@ PKG="com.sanketptt.latchmic"
 export TEST_ROOM="${TEST_ROOM:-RM-5ZTR}"
 ART="emulator-artifacts"
 mkdir -p "$ART"
+export PYTHONPATH="$PWD/scripts/ci-runtime"
+
+collect_failure_diagnostics() {
+  local rc=$?
+  if [ "$rc" -ne 0 ]; then
+    adb exec-out screencap -p > "$ART/screen-final-failure.png" 2>/dev/null || true
+    adb logcat -d -s SanketDiag:V LatchMain:V LatchWebView:V AndroidRuntime:E > "$ART/failure-logcat.txt" 2>/dev/null || true
+  fi
+  return "$rc"
+}
+trap collect_failure_diagnostics EXIT
 
 echo "=== 1. Waiting for emulator boot ==="
 adb wait-for-device
@@ -18,6 +29,10 @@ done
 sleep 3
 adb shell wm dismiss-keyguard || true
 adb shell input keyevent 82 || true
+
+# Avoid emulator system "not responding" dialogs covering the app.
+adb shell settings put global hide_error_dialogs 1 || true
+adb shell settings put global anr_show_background 0 || true
 
 echo "=== 2. Installing debug APK & granting permissions ==="
 adb install -r app/build/outputs/apk/debug/app-debug.apk
@@ -71,9 +86,19 @@ find_node_center() {
   adb shell uiautomator dump /sdcard/window_dump.xml >/dev/null 2>&1 || return 1
   adb pull /sdcard/window_dump.xml /tmp/window_dump.xml >/dev/null 2>&1 || return 1
   python3 - "$target" <<'PY'
-import re, sys, xml.etree.ElementTree as ET
+import re, sys, subprocess, xml.etree.ElementTree as ET
 target = sys.argv[1]
 tree = ET.parse("/tmp/window_dump.xml")
+nodes = list(tree.iter("node"))
+# Dismiss only the emulator launcher's own ANR dialog.
+if any(n.attrib.get("text", "").startswith("Pixel Launcher") and "responding" in n.attrib.get("text", "") for n in nodes):
+    for n in nodes:
+        if n.attrib.get("resource-id") == "android:id/aerr_wait":
+            m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", n.attrib.get("bounds", ""))
+            if m:
+                x1, y1, x2, y2 = map(int, m.groups())
+                subprocess.run(["adb", "shell", "input", "tap", str((x1+x2)//2), str((y1+y2)//2)], check=False)
+    sys.exit(1)
 for node in tree.iter("node"):
     rid = node.attrib.get("resource-id", "")
     txt = node.attrib.get("text", "")
