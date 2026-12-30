@@ -289,8 +289,11 @@ class LatchEngine(
         seg.segmentTimerJob = scope.launch {
             delay(segMs)
             if (activeSegment === seg) {
-                endSegment("segment-limit")
-                if (latched) requestFloor()
+                // Launch in parent scope so endSegment cancelling seg.segmentTimerJob cannot cancel itself
+                scope.launch {
+                    endSegment("segment-limit")
+                    if (latched) requestFloor()
+                }
             }
         }
     }
