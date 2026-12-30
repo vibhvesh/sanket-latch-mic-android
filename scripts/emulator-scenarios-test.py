@@ -66,18 +66,104 @@ def keyguard_locked():
     return ("isKeyguardShowing=true" in kg) or ("mShowingLockscreen=true" in kg) or ("isStatusBarKeyguard=true" in out) \
         or ("mDreamingLockscreen=true" in out) or ("KeyguardShowing=true" in out) or ("showing=true" in kg and "secure" in kg)
 
+def pin_pad():
+    """Return on-screen PIN button centers from the accessibility tree, if available."""
+    import re, xml.etree.ElementTree as ET
+    try:
+        adb("shell", "uiautomator", "dump", "/sdcard/unlock-ui.xml", check=False)
+        xml = adb("shell", "cat", "/sdcard/unlock-ui.xml", check=False)
+        root = ET.fromstring(xml[xml.index("<hierarchy>"):xml.rindex("</hierarchy>") + len("</hierarchy>")])
+    except Exception:
+        return {}
+    buttons = {}
+    for n in root.iter("node"):
+        rid = n.get("resource-id", "").split("/")[-1]
+        text = n.get("text", "")
+        b = re.findall(r"[0-9]+", n.get("bounds", ""))
+        if len(b) != 4:
+            continue
+        x1, y1, x2, y2 = map(int, b)
+        if x2 <= x1 or y2 <= y1:
+            continue
+        center = ((x1 + x2) // 2, (y1 + y2) // 2)
+        if re.fullmatch(r"key[0-9]", rid):
+            buttons[rid[-1]] = center
+        elif rid == "key_enter":
+            buttons["enter"] = center
+        elif n.get("package") == "com.android.systemui" and re.fullmatch(r"[0-9]", text):
+            buttons.setdefault(text, center)
+    return buttons
+
+def keyguard_details():
+    out = adb("shell", "dumpsys", "window", check=False)
+    keys = ("isStatusBarKeyguard=", "mDreamingLockscreen=", "KeyguardShowing=", "isKeyguardShowing=", "mShowingLockscreen=")
+    return " | ".join(sorted(set(l.strip() for l in out.splitlines() if any(k in l for k in keys))))
+
+def unlock_pin():
+    # Pixel 6 emulator, 1080x2400. Fixed coordinates are a fallback when the
+    # accessibility tree does not expose the system lock screen.
+    fallback = {
+        "1": (267, 1145), "2": (542, 1149), "3": (817, 1149),
+        "4": (270, 1402), "5": (543, 1401), "6": (814, 1404),
+        "7": (269, 1646), "8": (541, 1655), "9": (816, 1652),
+        "0": (541, 1908), "delete": (270, 1905), "enter": (819, 1905),
+    }
+    for attempt in range(3):
+        adb("shell", "input", "keyevent", "224", check=False)
+        time.sleep(2)
+        if not keyguard_locked():
+            break
+        adb("shell", "input", "keyevent", "82", check=False)
+        time.sleep(1)
+        adb("shell", "wm", "dismiss-keyguard", check=False)
+        time.sleep(1)
+        pad = pin_pad()
+        if not all(d in pad for d in set(PIN)):
+            adb("shell", "input", "swipe", "540", "1800", "540", "600", "300", check=False)
+            time.sleep(2)
+            pad = pin_pad()
+        if not keyguard_locked():
+            break
+        found = all(d in pad for d in set(PIN))
+        print(f"PIN unlock attempt {attempt + 1}: on-screen keypad {'found' if found else 'not found, using Pixel 6 coordinates'}; {keyguard_details()}", flush=True)
+        shot(f"D-pin-attempt-{attempt + 1}")
+        if attempt < 2:
+            buttons = dict(fallback)
+            if found:
+                buttons.update(pad)
+            for _ in range(len(PIN)):
+                x, y = buttons["delete"]
+                adb("shell", "input", "tap", str(x), str(y), check=False)
+                time.sleep(0.15)
+            for d in PIN:
+                x, y = buttons[d]
+                adb("shell", "input", "tap", str(x), str(y), check=False)
+                time.sleep(0.4)
+            if keyguard_locked():
+                x, y = buttons["enter"]
+                adb("shell", "input", "tap", str(x), str(y), check=False)
+        else:
+            # A second key-event attempt unlocked the emulator in a previous run,
+            # after the PIN pad was already open.
+            for _ in range(len(PIN)):
+                adb("shell", "input", "keyevent", "67", check=False)
+            for d in PIN:
+                adb("shell", "input", "keyevent", str(7 + int(d)), check=False)
+                time.sleep(0.4)
+            adb("shell", "input", "keyevent", "66", check=False)
+        time.sleep(2)
+        print(f"PIN unlock attempt {attempt + 1}: keyguard_showing={keyguard_locked()}; {keyguard_details()}", flush=True)
+        if not keyguard_locked():
+            break
+
 def unlock():
     adb("shell", "input", "keyevent", "224", check=False)
     time.sleep(1)
     if PIN_ENABLED:
-        adb("shell", "input", "swipe", "540", "1800", "540", "600", "300", check=False)
+        unlock_pin()
         time.sleep(1)
-        # Key events reach the keyguard PIN pad reliably; "input text" often does not.
-        for d in PIN:
-            adb("shell", "input", "keyevent", str(7 + int(d)), check=False)
-            time.sleep(0.3)
-        adb("shell", "input", "keyevent", "66", check=False)
-        time.sleep(1.5)
+        print("screen UNLOCK requested (awake=%s, keyguard_showing=%s)" % (screen_on(), keyguard_locked()), flush=True)
+        return
     adb("shell", "wm", "dismiss-keyguard", check=False)
     adb("shell", "input", "keyevent", "82", check=False)
     time.sleep(2)
@@ -316,7 +402,7 @@ def main():
     time.sleep(1)
     marker = mark()
     lock()
-    wait_native_floor(marker, "D")
+    d_native = wait_native_floor(marker, "D")
     time.sleep(8)
     # Wake the screen but stay on the keyguard, then bring the activity to the front behind/over it.
     adb("shell", "input", "keyevent", "224", check=False)
@@ -347,8 +433,30 @@ def main():
     # Page must not have re-latched / taken the floor: every clip started while locked must be native (encoder 'android').
     time.sleep(5)
     print("D: diagnostics while on keyguard:\n" + "\n".join(l for l in new.splitlines() if any(k in l for k in ("handback", "owner", "SCREEN", "USER_PRESENT", "activity", "floor granted", "segment end"))), flush=True)
+    import re
+    d_log = adb("logcat", "-d", "-s", "SanketDiag:V", "LatchMain:V", "LatchWebView:V", check=False)
+    open(f"{ART}/D-locked-logcat.txt", "w").write(d_log)
+    grants = [m.group(1) for m in re.finditer(r"LatchEngine. floor granted .latch., tx=([0-9a-fA-F-]+)", d_native)]
+    assert grants, "D: no native floor grant timestamp"
+    lines = d_log.splitlines()
+    starts = [i for i, l in enumerate(lines) if "[LatchEngine] floor granted" in l and grants[0] in l]
+    assert starts, "D: initial native floor grant missing from logcat"
+    d_lines = lines[starts[0]:]
+    page_grants = [l for l in d_lines if "[latchmic] floor granted" in l]
+    print(f"D: page floor grants while native owned the locked session: {len(page_grants)}", flush=True)
+    for l in d_lines:
+        if any(k in l for k in ("floor granted", "mic open", "sanket-native-guard", "session owner", "USER_PRESENT")):
+            print("   ", l[:240], flush=True)
+    assert not page_grants, "D: page took the floor while the keyguard was locked"
+    assert keyguard_locked(), "D: keyguard disappeared before the PIN was entered"
+    d_page = page.snap()
+    print("D: page while keyguard locked", json.dumps(d_page), flush=True)
+    if d_page.get("ready"):
+        assert d_page.get("owner") == "native" and not d_page.get("latched") and not d_page.get("micLive"), d_page
     shot("D-keyguard")
     unlock()
+    if keyguard_locked():
+        raise AssertionError("D: emulator is still on the PIN lock screen; test could not unlock it")
     s = page.wait(lambda s: s.get("latched") and s.get("state") == "listening", "D re-latched after unlock", 120)
     print("D: PASS native kept ownership on the keyguard; re-latched after unlock", json.dumps(s), flush=True)
     print("D: locksettings clear ->", adb("shell", "locksettings", "clear", "--old", PIN, check=False).strip(), flush=True)
@@ -358,6 +466,7 @@ def main():
     page.wait(lambda s: not s.get("latched") and not s.get("stopping"), "final idle", 90)
 
     save_diag("scenarios-diagnostics")
+    open(f"{ART}/scenarios-logcat.txt", "w").write(adb("logcat", "-d", "-s", "SanketDiag:V", "LatchMain:V", "LatchWebView:V", "AndroidRuntime:E", check=False))
     print("ALL SCENARIOS PASSED", json.dumps(results), flush=True)
 
 if __name__ == "__main__":

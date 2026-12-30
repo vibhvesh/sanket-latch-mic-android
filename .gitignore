@@ -8,3 +8,5 @@ local.properties
 *.jks
 keystore.properties
 SanketLatchMic.apk
+.kotlin/
+__pycache__/
