@@ -9,5 +9,5 @@ object WebConfig {
     /** Name of the JavaScript bridge object exposed to the page. */
     const val BRIDGE_NAME = "SanketNative"
     /** How often the injected watcher reports the page state to the app. */
-    const val WATCH_INTERVAL_MS = 1000
+    const val WATCH_INTERVAL_MS = 500
 }

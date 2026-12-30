@@ -22,7 +22,8 @@ class RelayApiClient(
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .writeTimeout(60, TimeUnit.SECONDS)
-        .build()
+        .build(),
+    private val logger: (String) -> Unit = {}
 ) {
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
@@ -30,7 +31,8 @@ class RelayApiClient(
         path: String,
         method: String = "GET",
         token: String? = null,
-        body: JSONObject? = null
+        body: JSONObject? = null,
+        logStatus: Boolean = false
     ): JSONObject = withContext(Dispatchers.IO) {
         val builder = Request.Builder()
             .url(baseUrl.trimEnd('/') + path)
@@ -48,6 +50,9 @@ class RelayApiClient(
         }
         http.newCall(builder.build()).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
+            if (logStatus) {
+                logger("$method $path -> HTTP ${resp.code}")
+            }
             val data = try {
                 if (raw.isBlank()) JSONObject() else JSONObject(raw)
             } catch (_: Exception) {
@@ -121,7 +126,7 @@ class RelayApiClient(
 
     suspend fun joinRoom(token: String, roomId: String): JSONObject {
         val encoded = URLEncoder.encode(roomId, "UTF-8")
-        return request("/api/rooms/$encoded/join", method = "POST", token = token, body = JSONObject())
+        return request("/api/rooms/$encoded/join", method = "POST", token = token, body = JSONObject(), logStatus = true)
     }
 
     suspend fun listClips(token: String, roomId: String): List<Clip> {
@@ -138,7 +143,7 @@ class RelayApiClient(
             val body = JSONObject()
                 .put("audioBase64", audioBase64)
                 .put("mimeType", mimeType)
-            val data = request("/api/transcription", method = "POST", token = token, body = body)
+            val data = request("/api/transcription", method = "POST", token = token, body = body, logStatus = true)
             val text = data.optString("text", "").replace(Regex("\\s+"), " ").trim()
             if (text.isEmpty()) {
                 TranscriptionResult("", null)
@@ -151,7 +156,8 @@ class RelayApiClient(
                     .ifBlank { null }
                 TranscriptionResult(text, lang)
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            logger("POST /api/transcription error: ${e.message}")
             TranscriptionResult("", null)
         }
     }
@@ -175,7 +181,7 @@ class RelayApiClient(
             .put("transcriptLang", transcriptLang ?: JSONObject.NULL)
             .put("targetLang", JSONObject.NULL)
             .put("durationMs", durationMs)
-        return request("/api/rooms/$encoded/clips", method = "POST", token = token, body = body)
+        return request("/api/rooms/$encoded/clips", method = "POST", token = token, body = body, logStatus = true)
     }
 
     private fun parseRoom(o: JSONObject): Room = Room(
@@ -188,10 +194,10 @@ class RelayApiClient(
     private fun parseClip(o: JSONObject): Clip = Clip(
         clipId = o.optString("clipId", o.optString("id", "")),
         transmissionId = o.optString("transmissionId", ""),
-        username = o.optString("username", "Unknown").ifBlank { "Unknown" },
-        startedAt = o.optString("startedAt", ""),
+        username = o.optString("username", "Unknown"),
+        startedAt = o.optString("startedAt", o.optString("createdAt", "")),
         transcript = o.optString("transcript", ""),
-        translation = o.optString("translation", ""),
+        translation = o.optString("translation", o.optString("translatedText", "")),
         transcriptionStatus = o.optString("transcriptionStatus", ""),
         transcriptHidden = o.optBoolean("transcriptHidden", false),
         durationMs = o.optLong("durationMs", 0L)

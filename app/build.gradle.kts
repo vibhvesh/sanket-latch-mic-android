@@ -21,8 +21,8 @@ android {
         applicationId = "com.sanketptt.latchmic"
         minSdk = 26
         targetSdk = 34
-        versionCode = 2
-        versionName = "2.0.0"
+        versionCode = 3
+        versionName = "2.1.0"
     }
 
     signingConfigs {
@@ -68,8 +68,8 @@ android {
 }
 
 dependencies {
-        implementation("androidx.core:core-ktx:1.13.1")
-    implementation(project(":core-protocol")) // v1 native code kept in repo, unused by the v2 WebView app
+    implementation("androidx.core:core-ktx:1.13.1")
+    implementation(project(":core-protocol"))
     implementation("androidx.webkit:webkit:1.11.0")
     implementation("androidx.activity:activity-ktx:1.9.2")
     implementation("androidx.appcompat:appcompat:1.7.0")

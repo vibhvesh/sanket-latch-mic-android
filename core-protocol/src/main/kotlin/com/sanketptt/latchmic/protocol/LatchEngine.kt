@@ -14,7 +14,7 @@ import kotlin.random.Random
 
 /**
  * Platform audio capture abstraction so LatchEngine can be unit-tested on JVM
- * and backed by Android AudioRecord in :app.
+ * and backed by Android MediaRecorder in :app.
  */
 interface AudioCaptureController {
     suspend fun openMic(plainMic: Boolean, voiceGate: Boolean)
@@ -263,7 +263,17 @@ class LatchEngine(
             return
         }
 
-        audio.startSegment()
+        try {
+            audio.startSegment()
+        } catch (e: Exception) {
+            logger("audio.startSegment failed: ${e.javaClass.simpleName}: ${e.message}")
+            if (result.token.isNotBlank()) {
+                socket.releasePtt(room.roomId, result.token)
+            }
+            scheduleRetry("Mic busy, retrying…")
+            return
+        }
+
         val maxS = room.maxPttSeconds.takeIf { it > 0 } ?: RelayConfig.DEFAULT_MAX_PTT_SECONDS
         val segMs = maxOf(5, maxS - RelayConfig.SEGMENT_MARGIN_SECONDS) * 1000L
         val seg = ActiveSegment(
@@ -326,7 +336,7 @@ class LatchEngine(
             )
             clipsSaved += 1
             val preview = if (spoken.transcript.isNotBlank()) "“${spoken.transcript.take(80)}”" else "(no transcript)"
-            logger("clip saved tx=$transmissionId bytes=${recorded.bytes.size} $preview")
+            logger("clip saved tx=$transmissionId mime=${recorded.mimeType} bytes=${recorded.bytes.size} $preview")
         } catch (e: Exception) {
             clipsFailed += 1
             logger("clip save failed: ${e.message}")

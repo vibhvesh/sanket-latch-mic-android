@@ -1,6 +1,7 @@
 package com.sanketptt.latchmic.ui
 
 import android.annotation.SuppressLint
+import android.content.Intent
 import android.os.Bundle
 import android.util.Log
 import android.view.ViewGroup
@@ -11,8 +12,10 @@ import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import com.sanketptt.latchmic.diagnostics.DiagnosticsLog
 import com.sanketptt.latchmic.permissions.AppPermissions
 import com.sanketptt.latchmic.service.KeepAliveService
+import com.sanketptt.latchmic.web.AuthSnapshot
 import com.sanketptt.latchmic.web.NativeBridge
 import com.sanketptt.latchmic.web.PageScripts
 import com.sanketptt.latchmic.web.PageState
@@ -21,7 +24,8 @@ import com.sanketptt.latchmic.web.WebViewSetup
 
 /**
  * Hosts the Latch Mic web page full-screen. The page is never paused when the app goes
- * to the background or the screen locks; KeepAliveService keeps the process alive.
+ * to the background or the screen locks; KeepAliveService keeps the process alive and
+ * hands off active latch sessions to NativeBackgroundEngine while locked.
  */
 class MainActivity : AppCompatActivity() {
     private lateinit var webView: WebView
@@ -31,6 +35,9 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        DiagnosticsLog.init(this)
+        DiagnosticsLog.log(TAG, "MainActivity onCreate")
+
         val root = FrameLayout(this)
         root.setBackgroundColor(0xFF0B1220.toInt())
         webView = WebView(this)
@@ -42,7 +49,11 @@ class MainActivity : AppCompatActivity() {
             insets
         }
 
-        val bridge = NativeBridge { s -> onPageState(s) }
+        val bridge = NativeBridge(
+            onState = { s -> onPageState(s) },
+            onAuth = { a -> onAuthSnapshot(a) },
+            onOpenLogs = { startActivity(Intent(this, DiagnosticsActivity::class.java)) }
+        )
         WebViewSetup.configure(webView, bridge) { AppPermissions.requestMissing(this) }
         instance = this
 
@@ -64,13 +75,19 @@ class MainActivity : AppCompatActivity() {
         KeepAliveService.updateState(s)
     }
 
+    private fun onAuthSnapshot(a: AuthSnapshot) {
+        KeepAliveService.updateAuth(a)
+    }
+
     override fun onResume() {
         super.onResume()
-        // Deliberately NOT calling webView.onResume(): harmless either way, but we never pause it.
+        DiagnosticsLog.log(TAG, "MainActivity onResume (micGranted=${AppPermissions.micGranted(this)} batteryExempt=${AppPermissions.isBatteryExempt(this)})")
         webView.onResume()
         webView.resumeTimers()
-        // Start the keep-alive service while visible so mic access survives the lock screen.
-        if (AppPermissions.micGranted(this)) KeepAliveService.start(this)
+        // Start/promote the keep-alive service while visible so mic access survives the lock screen.
+        if (AppPermissions.micGranted(this)) {
+            KeepAliveService.notifyActivityResumed(this)
+        }
         webView.evaluateJavascript(PageScripts.RESUME_AUDIO, null)
         if (askedRuntime && !askedBattery && AppPermissions.micGranted(this)) {
             askedBattery = true
@@ -82,13 +99,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
-        // Do NOT pause the WebView: the page must keep capturing and playing while locked.
+        // Do NOT pause the WebView: the page stays live while native handoff coordinates cleanly.
         CookieManager.getInstance().flush()
         super.onPause()
     }
 
     override fun onStop() {
         // Do NOT call webView.onPause() or pauseTimers() here.
+        DiagnosticsLog.log(TAG, "MainActivity onStop")
+        KeepAliveService.notifyActivityStopped(this)
         super.onStop()
     }
 
@@ -101,7 +120,7 @@ class MainActivity : AppCompatActivity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == AppPermissions.REQ_RUNTIME) {
             val mic = AppPermissions.micGranted(this)
-            Log.i(TAG, "runtime permissions result, mic granted=$mic")
+            DiagnosticsLog.log(TAG, "runtime permissions result, micGranted=$mic")
             if (mic) KeepAliveService.start(this)
             if (!askedBattery) {
                 askedBattery = true
@@ -128,7 +147,23 @@ class MainActivity : AppCompatActivity() {
         fun stopLatchInPage() {
             val a = instance ?: return
             a.runOnUiThread {
-                a.webView.evaluateJavascript(PageScripts.STOP) { r -> Log.i(TAG, "stop in page -> $r") }
+                a.webView.evaluateJavascript(PageScripts.STOP) { r -> DiagnosticsLog.log(TAG, "stop in page -> $r") }
+            }
+        }
+
+        /** Called by KeepAliveService before native background takeover: release page latch/mic. */
+        fun handoffToNativeInPage() {
+            val a = instance ?: return
+            a.runOnUiThread {
+                a.webView.evaluateJavascript(PageScripts.HANDOFF_TO_NATIVE) { r -> DiagnosticsLog.log(TAG, "handoff in page -> $r") }
+            }
+        }
+
+        /** Called by KeepAliveService after unlock: re-latch the page so UI stays continuous. */
+        fun resumeLatchInPage() {
+            val a = instance ?: return
+            a.runOnUiThread {
+                a.webView.evaluateJavascript(PageScripts.RESUME_FROM_NATIVE) { r -> DiagnosticsLog.log(TAG, "resume latch in page -> $r") }
             }
         }
     }

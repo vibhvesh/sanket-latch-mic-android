@@ -37,7 +37,7 @@ class LiveRelayIntegrationTest {
             println("[LIVE-TEST] $msg")
         }
 
-        val api = RelayApiClient()
+        val api = RelayApiClient(logger = log)
         val login = api.login(email, password)
         log("Logged in as ${login.user.username} (${login.user.userId})")
         assertTrue(login.token.isNotBlank())
@@ -57,7 +57,7 @@ class LiveRelayIntegrationTest {
             }
         })
         socket.connect(login.token)
-        withTimeout(10_000) { connected.await() }
+        withTimeout(15_000) { connected.await() }
 
         val joinAck = socket.joinRoom(room.roomId)
         assertTrue("room:join failed: ${joinAck.message}", joinAck.ok)
@@ -65,23 +65,32 @@ class LiveRelayIntegrationTest {
         val selfId = joinAck.selfUserId ?: login.user.userId
         log("Joined room via socket. selfId=$selfId, maxPtt=${effectiveRoom.maxPttSeconds}s")
 
-        // Use real speech WAV if TEST_WAV_PATH is set, else synthesize a 1.5s 440Hz tone
-        val wavBytes: ByteArray = run {
+        // Prefer real WebM/Opus speech file (TEST_WEBM_PATH), else TEST_WAV_PATH, else synthesized WAV tone
+        val (audioBytes, mimeType, expectTranscript) = run {
+            val webmPath = System.getenv("TEST_WEBM_PATH").orEmpty()
+            val webmFile = if (webmPath.isNotBlank()) File(webmPath) else null
             val wavPath = System.getenv("TEST_WAV_PATH").orEmpty()
-            val f = if (wavPath.isNotBlank()) File(wavPath) else null
-            if (f != null && f.exists() && f.length() > 100) {
-                log("Using speech WAV file: ${f.name} (${f.length()} bytes)")
-                f.readBytes()
-            } else {
-                log("Synthesizing 1.5s 440Hz WAV tone")
-                val sampleRate = 16000
-                val samples = (sampleRate * 1.5).toInt()
-                val buf = ByteBuffer.allocate(samples * 2).order(ByteOrder.LITTLE_ENDIAN)
-                for (i in 0 until samples) {
-                    val v = (sin(2.0 * PI * 440.0 * i / sampleRate) * 12000.0).toInt().toShort()
-                    buf.putShort(v)
+            val wavFile = if (wavPath.isNotBlank()) File(wavPath) else null
+            when {
+                webmFile != null && webmFile.exists() && webmFile.length() > 100 -> {
+                    log("Using speech WebM/Opus file: ${webmFile.name} (${webmFile.length()} bytes)")
+                    Triple(webmFile.readBytes(), "audio/webm", true)
                 }
-                WavEncoder.encodePcm16Mono(buf.array(), sampleRate)
+                wavFile != null && wavFile.exists() && wavFile.length() > 100 -> {
+                    log("Using speech WAV file: ${wavFile.name} (${wavFile.length()} bytes)")
+                    Triple(wavFile.readBytes(), WavEncoder.MIME_WAV, false)
+                }
+                else -> {
+                    log("Synthesizing 1.5s 440Hz WAV tone")
+                    val sampleRate = 16000
+                    val samples = (sampleRate * 1.5).toInt()
+                    val buf = ByteBuffer.allocate(samples * 2).order(ByteOrder.LITTLE_ENDIAN)
+                    for (i in 0 until samples) {
+                        val v = (sin(2.0 * PI * 440.0 * i / sampleRate) * 12000.0).toInt().toShort()
+                        buf.putShort(v)
+                    }
+                    Triple(WavEncoder.encodePcm16Mono(buf.array(), sampleRate), WavEncoder.MIME_WAV, false)
+                }
             }
         }
 
@@ -93,8 +102,8 @@ class LiveRelayIntegrationTest {
                 log("fakeAudio.startSegment()")
             }
             override suspend fun stopSegment(): RecordedAudio {
-                log("fakeAudio.stopSegment() -> ${wavBytes.size} bytes")
-                return RecordedAudio(wavBytes, WavEncoder.MIME_WAV)
+                log("fakeAudio.stopSegment() -> ${audioBytes.size} bytes ($mimeType)")
+                return RecordedAudio(audioBytes, mimeType)
             }
             override fun closeMic() {
                 log("fakeAudio.closeMic()")
@@ -114,14 +123,14 @@ class LiveRelayIntegrationTest {
         )
 
         engine.start(TransmitMode.LATCH)
-        // Wait until listening (floor granted)
-        withTimeout(10_000) {
+        // Wait up to 3 minutes for the floor in case VIRTUAL is currently busy
+        withTimeout(180_000) {
             while (engine.snapshot.value.state != LatchState.LISTENING) {
-                delay(100)
+                delay(200)
             }
         }
-        log("Floor granted! Holding for 1.5s…")
-        delay(1500)
+        log("Floor granted! Holding for 2.0s…")
+        delay(2000)
         engine.stop("test-done")
 
         val snap = engine.snapshot.value
@@ -130,11 +139,17 @@ class LiveRelayIntegrationTest {
         assertEquals("Expected 0 failed clips", 0, snap.clipsFailed)
 
         // Verify clip appears in GET /api/rooms/{id}/clips
-        delay(1500)
+        delay(2000)
         val clips = api.listClips(login.token, room.roomId)
         assertTrue("Expected at least 1 clip in room", clips.isNotEmpty())
-        val latest = clips.maxByOrNull { it.startedAt }!!
+        val latest = clips.firstOrNull { it.username.equals(login.user.username, ignoreCase = true) }
+            ?: clips.maxByOrNull { it.startedAt }!!
         log("Latest clip in room: id=${latest.clipId}, user=${latest.username}, status=${latest.transcriptionStatus}, transcript='${latest.transcript}'")
+
+        if (expectTranscript) {
+            assertEquals("Expected completed transcription for WebM/Opus speech", "completed", latest.transcriptionStatus)
+            assertTrue("Expected non-empty transcript", latest.transcript.isNotBlank())
+        }
 
         engine.destroy()
         socket.disconnect()

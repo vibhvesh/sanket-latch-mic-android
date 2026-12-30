@@ -35,6 +35,11 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".ui.DiagnosticsActivity"
+            android:exported="false"
+            android:label="Diagnostics Log" />
+
         <service
             android:name=".service.KeepAliveService"
             android:enabled="true"

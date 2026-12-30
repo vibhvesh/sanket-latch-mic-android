@@ -8,16 +8,35 @@ object PageScripts {
 
     /**
      * Runs at document start (before the page's own modules):
+     *  - pins document.visibilityState='visible' / document.hidden=false and swallows
+     *    visibilitychange / pagehide / freeze events so Chromium backgrounding doesn't
+     *    trigger the page's own disconnect/release handlers,
      *  - makes the page's Screen Wake Lock usage harmless (resolves with a dummy lock),
-     *  - keeps the login across app restarts (the page stores its token in sessionStorage,
-     *    which a WebView loses when the app process ends; mirror it to localStorage),
-     *  - reports latch / channel state to the native bridge.
+     *  - keeps the login across app restarts (mirrors sessionStorage token to localStorage),
+     *  - reports latch / channel / auth state to the native bridge for seamless background handoff.
      */
     val DOCUMENT_START = """
 (function () {
   if (window.__sanketNativeInstalled) return;
   window.__sanketNativeInstalled = true;
   var TK = 'latchmic_token', UK = 'latchmic_user';
+
+  // 0) Visibility / lifecycle mitigations so hidden WebView does not trigger pagehide/visibility handlers.
+  try {
+    Object.defineProperty(Document.prototype, 'hidden', { get: function () { return false; }, configurable: true });
+    Object.defineProperty(Document.prototype, 'visibilityState', { get: function () { return 'visible'; }, configurable: true });
+    Object.defineProperty(document, 'hidden', { get: function () { return false; }, configurable: true });
+    Object.defineProperty(document, 'visibilityState', { get: function () { return 'visible'; }, configurable: true });
+  } catch (e) {}
+  try {
+    var swallow = function (e) {
+      try { e.stopImmediatePropagation(); } catch (err) {}
+    };
+    window.addEventListener('pagehide', swallow, true);
+    window.addEventListener('freeze', swallow, true);
+    document.addEventListener('visibilitychange', swallow, true);
+    document.addEventListener('freeze', swallow, true);
+  } catch (e) {}
 
   // 1) Screen Wake Lock: the native app holds its own locks; give the page a harmless dummy.
   try {
@@ -48,10 +67,13 @@ object PageScripts {
     var t = e.target;
     var btn = t && t.closest ? t.closest('#logoutBtn') : null;
     if (btn) { try { localStorage.removeItem(TK); localStorage.removeItem(UK); } catch (err) {} }
+    var lb = t && t.closest ? t.closest('#latchBtn') : null;
+    if (lb) { setTimeout(report, 80); }
   }, true);
 
-  // 3) State watcher -> SanketNative bridge.
+  // 3) State + auth watcher -> SanketNative bridge.
   var last = '';
+  var lastAuth = '';
   function report() {
     try {
       var t = sessionStorage.getItem(TK);
@@ -61,10 +83,28 @@ object PageScripts {
       var a = window.latchMic;
       var l = a && a.latch;
       var txt = function (id) { var el = document.getElementById(id); return el ? (el.textContent || '').trim() : ''; };
+      var maxEl = document.getElementById('maxMinutes');
+      var maxMin = maxEl ? parseInt(maxEl.value || '10', 10) : 10;
+      if (isNaN(maxMin) || maxMin < 0) maxMin = 10;
+      var roomId = (a && a.room && a.room.roomId) || '';
+      var roomName = (a && a.room && a.room.roomName) || txt('channelName');
+      var maxPtt = (a && a.room && Number(a.room.maxPttSeconds)) || 60;
+      var userId = (a && a.user && (a.user.userId || a.user.id)) || '';
+      var token = (a && a.token) || sessionStorage.getItem(TK) || localStorage.getItem(TK) || '';
+
+      if (window.SanketNative && window.SanketNative.setAuth) {
+        var authKey = token + '|' + userId + '|' + roomId + '|' + roomName + '|' + maxPtt + '|' + maxMin;
+        if (authKey !== lastAuth) {
+          lastAuth = authKey;
+          window.SanketNative.setAuth(token, userId, roomId, roomName, maxPtt, maxMin);
+        }
+      }
+
       var s = {
-        loggedIn: !!(a && a.token),
+        loggedIn: !!token,
         joined: !!(a && a.joined),
-        channel: txt('channelName'),
+        channel: roomName,
+        roomId: roomId,
         channelState: txt('channelState'),
         latched: !!(l && l.latched),
         mode: (l && l.mode) || '',
@@ -92,6 +132,30 @@ object PageScripts {
     var l = a && a.latch;
     if (l && l.latched) { l.stop('native-stop'); return 'stopped'; }
     return 'idle';
+  } catch (e) { return 'error: ' + e.message; }
+})();
+""".trimIndent()
+
+    /** Release the WebView's latch/mic so the native background engine can take over cleanly. */
+    val HANDOFF_TO_NATIVE = """
+(function () {
+  try {
+    var a = window.latchMic;
+    var l = a && a.latch;
+    if (l && l.latched) { l.stop('native-handoff'); return 'handed-off'; }
+    return 'not-latched';
+  } catch (e) { return 'error: ' + e.message; }
+})();
+""".trimIndent()
+
+    /** Re-latch the WebView page when returning from the lock screen after native background handoff. */
+    val RESUME_FROM_NATIVE = """
+(function () {
+  try {
+    var a = window.latchMic;
+    var l = a && a.latch;
+    if (l && !l.latched) { l.latchOn(); return 're-latched'; }
+    return l && l.latched ? 'already-latched' : 'no-latch';
   } catch (e) { return 'error: ' + e.message; }
 })();
 """.trimIndent()
