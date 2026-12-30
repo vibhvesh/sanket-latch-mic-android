@@ -52,12 +52,21 @@ class MainActivity : AppCompatActivity() {
         val bridge = NativeBridge(
             onState = { s -> onPageState(s) },
             onAuth = { a -> onAuthSnapshot(a) },
-            onOpenLogs = { startActivity(Intent(this, DiagnosticsActivity::class.java)) }
+            onOpenLogs = { startActivity(Intent(this, DiagnosticsActivity::class.java)) },
+            onUserStopped = { KeepAliveService.userStoppedFromPage() }
         )
         WebViewSetup.configure(webView, bridge) { AppPermissions.requestMissing(this) }
         instance = this
 
-        if (savedInstanceState != null) webView.restoreState(savedInstanceState) else webView.loadUrl(WebConfig.PAGE_URL)
+        // Debug builds only: allow emulator tests to use a dedicated test channel.
+        val debuggable = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        val debugRoom = if (debuggable) intent?.getStringExtra("debugRoom") else null
+        val startUrl = if (debugRoom != null && debugRoom.matches(Regex("[A-Za-z0-9-]+"))) {
+            WebConfig.PAGE_URL + "?room=" + debugRoom
+        } else {
+            WebConfig.PAGE_URL
+        }
+        if (savedInstanceState != null) webView.restoreState(savedInstanceState) else webView.loadUrl(startUrl)
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {

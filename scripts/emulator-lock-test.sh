@@ -2,6 +2,8 @@
 set -euo pipefail
 
 PKG="com.sanketptt.latchmic"
+# Dedicated test channel: do not interrupt anyone using VIRTUAL.
+export TEST_ROOM="${TEST_ROOM:-RM-5ZTR}"
 ART="emulator-artifacts"
 mkdir -p "$ART"
 
@@ -23,7 +25,7 @@ adb shell pm grant "$PKG" android.permission.RECORD_AUDIO
 adb shell pm grant "$PKG" android.permission.POST_NOTIFICATIONS
 adb shell dumpsys deviceidle whitelist +"$PKG"
 
-echo "=== 3. Fetching baseline clips from RM-HLQW ==="
+echo "=== 3. Fetching baseline clips from $TEST_ROOM ==="
 python3 - <<'PY' > "$ART/clips-before.json"
 import json, os, urllib.request
 req = urllib.request.Request(
@@ -37,7 +39,7 @@ with urllib.request.urlopen(req, timeout=20) as r:
 tok = login["token"]
 user = login.get("user", {}).get("username", "")
 req2 = urllib.request.Request(
-    "https://relay.canberravision.com/api/rooms/RM-HLQW/clips",
+    "https://relay.canberravision.com/api/rooms/" + os.environ["TEST_ROOM"] + "/clips",
     headers={"Authorization": "Bearer " + tok}
 )
 with urllib.request.urlopen(req2, timeout=20) as r:
@@ -48,7 +50,21 @@ cat "$ART/clips-before.json"
 
 echo "=== 4. Launching MainActivity ==="
 adb logcat -c
-adb shell am start -n "$PKG/.ui.MainActivity"
+python3 - <<'PYGUARD'
+import json, os, urllib.request, sys
+base = "https://relay.canberravision.com"
+def call(path, data=None, token=None):
+    h = {"Content-Type": "application/json"}
+    if token: h["Authorization"] = "Bearer " + token
+    req = urllib.request.Request(base + path, data=json.dumps(data).encode() if data else None, headers=h)
+    with urllib.request.urlopen(req, timeout=20) as r: return json.load(r)
+t = call("/api/auth/login", {"email": os.environ["TEST_RELAY_EMAIL"], "password": os.environ["TEST_RELAY_PASSWORD"]})["token"]
+r = call("/api/rooms/" + os.environ["TEST_ROOM"], token=t)["room"]
+if r.get("speaker"):
+    sys.exit("Test channel is busy; not interrupting its speaker")
+print("Test channel is free:", os.environ["TEST_ROOM"])
+PYGUARD
+adb shell am start -n "$PKG/.ui.MainActivity" --es debugRoom "$TEST_ROOM"
 
 find_node_center() {
   local target="$1"
@@ -110,7 +126,7 @@ fi
 echo "=== 7. Waiting for channel join ==="
 for i in $(seq 1 25); do
   if adb logcat -d -s SanketDiag:V | grep -q "joined=true"; then
-    echo "Joined VIRTUAL!"
+    echo "Joined $TEST_ROOM!"
     break
   fi
   sleep 2
@@ -208,7 +224,7 @@ with urllib.request.urlopen(req, timeout=20) as r:
     tok = json.loads(r.read())["token"]
 
 req2 = urllib.request.Request(
-    "https://relay.canberravision.com/api/rooms/RM-HLQW/clips",
+    "https://relay.canberravision.com/api/rooms/" + os.environ["TEST_ROOM"] + "/clips",
     headers={"Authorization": "Bearer " + tok}
 )
 with urllib.request.urlopen(req2, timeout=20) as r:
@@ -233,3 +249,6 @@ if errors:
 
 print("LOCKED-SCREEN EMULATOR TEST PASSED!")
 PY
+
+echo "=== 15. Testing manual latch release and UNLATCH ==="
+python3 scripts/emulator-release-test.py

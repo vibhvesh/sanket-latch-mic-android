@@ -130,7 +130,7 @@ object PageScripts {
   try {
     var a = window.latchMic;
     var l = a && a.latch;
-    if (l && l.latched) { l.stop('native-stop'); return 'stopped'; }
+    if (l && (l.latched || l.segment || l.stopping)) { (l.unlatch ? l.unlatch('native-stop') : l.stop('native-stop')); return 'stopped'; }
     return 'idle';
   } catch (e) { return 'error: ' + e.message; }
 })();

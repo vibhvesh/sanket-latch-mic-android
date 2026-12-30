@@ -48,6 +48,7 @@ class KeepAliveService : Service() {
     @Volatile private var nativeStatus = NativeBackgroundStatus()
     @Volatile private var resumePageLatchOnUnlock = false
     @Volatile private var handoffInProgress = false
+    @Volatile private var handbackGeneration = 0
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -88,6 +89,7 @@ class KeepAliveService : Service() {
             ACTION_STOP -> {
                 DiagnosticsLog.log(TAG, "notification Stop tapped")
                 resumePageLatchOnUnlock = false
+                handbackGeneration += 1
                 serviceScope.launch {
                     if (nativeEngine.isActive) {
                         nativeEngine.stop("notification-stop")
@@ -170,10 +172,28 @@ class KeepAliveService : Service() {
         }
     }
 
+    /** The user released the latch / tapped UNLATCH in the page: stop native background latch and never resume it. */
+    private fun onUserStopped() {
+        DiagnosticsLog.log(TAG, "user stopped from page (nativeActive=${nativeEngine.isActive} resumePageLatch=$resumePageLatchOnUnlock handoff=$handoffInProgress)")
+        resumePageLatchOnUnlock = false
+        handbackGeneration += 1
+        // Do not wait for the page's next status report: locking the phone right now must not
+        // start a new native takeover from the previously reported latched state.
+        state = state.copy(latched = false, mode = "", state = "releasing")
+        if (nativeEngine.isActive) {
+            serviceScope.launch {
+                nativeEngine.stop("user-stopped-in-page")
+                refreshNotification()
+            }
+        }
+        refreshNotification()
+    }
+
     private fun maybeHandbackToWebView() {
         if (!nativeEngine.isActive && !resumePageLatchOnUnlock) return
         val shouldResume = resumePageLatchOnUnlock
         resumePageLatchOnUnlock = false
+        val gen = ++handbackGeneration
         DiagnosticsLog.log(TAG, "starting Native -> WebView handback (shouldResume=$shouldResume)")
         serviceScope.launch {
             if (nativeEngine.isActive) {
@@ -181,7 +201,11 @@ class KeepAliveService : Service() {
             }
             if (shouldResume) {
                 delay(300L)
-                MainActivity.resumeLatchInPage()
+                if (gen != handbackGeneration) {
+                    DiagnosticsLog.log(TAG, "handback cancelled: user stopped the latch")
+                } else {
+                    MainActivity.resumeLatchInPage()
+                }
             }
             refreshNotification()
         }
@@ -331,6 +355,10 @@ class KeepAliveService : Service() {
             val changed = s.latched != state.latched || s.joined != state.joined || s.mode != state.mode || s.channel != state.channel
             state = s
             if (changed) instance?.refreshNotification()
+        }
+
+        fun userStoppedFromPage() {
+            instance?.onUserStopped()
         }
 
         fun updateAuth(a: AuthSnapshot) {

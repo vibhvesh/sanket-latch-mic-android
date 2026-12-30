@@ -37,7 +37,8 @@ data class AuthSnapshot(
 class NativeBridge(
     private val onState: (PageState) -> Unit,
     private val onAuth: (AuthSnapshot) -> Unit,
-    private val onOpenLogs: () -> Unit = {}
+    private val onOpenLogs: () -> Unit = {},
+    private val onUserStopped: () -> Unit = {}
 ) {
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var latched = false
@@ -66,6 +67,13 @@ class NativeBridge(
         )
         DiagnosticsLog.log(TAG, "auth updated: hasToken=${snap.token.isNotBlank()} room=${snap.roomName} (${snap.roomId}) maxPtt=${snap.maxPttSeconds}s maxMin=${snap.maxLatchMinutes}")
         main.post { onAuth(snap) }
+    }
+
+    /** Called by the web page when the user releases the latch or taps UNLATCH. */
+    @JavascriptInterface
+    fun userStopped() {
+        DiagnosticsLog.log(TAG, "page reports user stopped (latch released / UNLATCH)")
+        main.post { onUserStopped() }
     }
 
     @JavascriptInterface
