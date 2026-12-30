@@ -168,6 +168,22 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        /** Returns "live" if the page microphone is still open, "closed" otherwise ("unknown" if no page). */
+        suspend fun pageMicState(): String = kotlinx.coroutines.suspendCancellableCoroutine { cont ->
+            val a = instance
+            if (a == null) { cont.resume("unknown") {}; return@suspendCancellableCoroutine }
+            a.runOnUiThread {
+                try {
+                    a.webView.evaluateJavascript(PageScripts.PAGE_MIC_STATE) { r ->
+                        if (cont.isActive) cont.resume(if (r != null && r.contains("live")) "live" else "closed") {}
+                    }
+                } catch (e: Exception) {
+                    if (cont.isActive) cont.resume("unknown") {}
+                }
+            }
+            // If the renderer is frozen and never answers, the caller must not hang: handled by timeout below.
+        }
+
         /** Called by KeepAliveService after unlock: re-latch the page so UI stays continuous. */
         fun resumeLatchInPage() {
             val a = instance ?: return

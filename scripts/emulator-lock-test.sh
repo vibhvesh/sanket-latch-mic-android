@@ -179,3 +179,6 @@ PY
 
 echo "=== 15. Testing manual latch release and UNLATCH ==="
 python3 scripts/emulator-release-test.py
+
+echo "=== 16. v2.1.2 scenarios A/B/C ==="
+python3 scripts/emulator-scenarios-test.py

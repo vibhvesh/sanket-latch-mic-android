@@ -71,6 +71,17 @@ object PageScripts {
     if (lb) { setTimeout(report, 80); }
   }, true);
 
+  // 2b) While the native background engine holds the latch (screen locked), keep page playback hard-muted.
+  try {
+    setInterval(function () {
+      try {
+        if (!window.__sanketNativeHold) return;
+        var p = window.latchMic && window.latchMic.player;
+        if (p && p.setHardMute && !p.hardMuted) p.setHardMute(true);
+      } catch (e) {}
+    }, 400);
+  } catch (e) {}
+
   // 3) State + auth watcher -> SanketNative bridge.
   var last = '';
   var lastAuth = '';
@@ -130,21 +141,65 @@ object PageScripts {
   try {
     var a = window.latchMic;
     var l = a && a.latch;
+    window.__sanketNativeHold = false;
     if (l && (l.latched || l.segment || l.stopping)) { (l.unlatch ? l.unlatch('native-stop') : l.stop('native-stop')); return 'stopped'; }
     return 'idle';
   } catch (e) { return 'error: ' + e.message; }
 })();
 """.trimIndent()
 
-    /** Release the WebView's latch/mic so the native background engine can take over cleanly. */
+    /**
+     * Release the WebView's latch/mic so the native background engine can take over cleanly.
+     * Marks the release as a native handoff (never a user stop), keeps playback hard-muted while
+     * native transmits, and closes the page microphone as soon as the segment recorder has stopped
+     * (the page's own stop() only closes it after the ptt:release ack and token cleanup).
+     */
     val HANDOFF_TO_NATIVE = """
+(function () {
+  try {
+    window.__sanketNativeHold = true;
+    window.__sanketHandoffAt = Date.now();
+    var a = window.latchMic;
+    var l = a && a.latch;
+    try {
+      var p = a && a.player;
+      if (p && p.setHardMute) p.setHardMute(true);
+    } catch (e) {}
+    if (!l) return 'no-latch';
+    var closePageMic = function () {
+      try { if (l.sender) { l.sender.stopAll(); l.sender.closeMic(); } } catch (e) {}
+      try { if (l.meter && l.meter.stopMeter) l.meter.stopMeter(); } catch (e) {}
+      try { if (l.onMicStream) l.onMicStream(null); } catch (e) {}
+    };
+    var wasActive = !!(l.latched || l.segment || l.stopping);
+    if (l.latched) { l.stop('native-handoff'); }
+    // Close the mic once the page recorder has finished the segment (or after 1.5 s).
+    var tries = 0;
+    var iv = setInterval(function () {
+      tries++;
+      if (l.latched && Date.now() - window.__sanketHandoffAt > 50 && !l.stopping) { clearInterval(iv); return; }
+      if (!l.segment || tries >= 30) {
+        if (!l.latched) closePageMic();
+        clearInterval(iv);
+      }
+    }, 50);
+    if (!l.segment && !l.latched) closePageMic();
+    return wasActive ? 'handed-off' : 'not-latched';
+  } catch (e) { return 'error: ' + e.message; }
+})();
+""".trimIndent()
+
+    /** Returns 'live' while any page microphone track is still open, otherwise 'closed'. */
+    val PAGE_MIC_STATE = """
 (function () {
   try {
     var a = window.latchMic;
     var l = a && a.latch;
-    if (l && l.latched) { l.stop('native-handoff'); return 'handed-off'; }
-    return 'not-latched';
-  } catch (e) { return 'error: ' + e.message; }
+    var s = l && l.sender && l.sender.stream;
+    if (!s) return 'closed';
+    var live = s.getTracks().some(function (t) { return t.readyState === 'live'; });
+    return live ? 'live' : 'closed';
+  } catch (e) { return 'closed'; }
 })();
 """.trimIndent()
 
@@ -154,6 +209,7 @@ object PageScripts {
   try {
     var a = window.latchMic;
     var l = a && a.latch;
+    window.__sanketNativeHold = false;
     if (l && !l.latched) { l.latchOn(); return 're-latched'; }
     return l && l.latched ? 'already-latched' : 'no-latch';
   } catch (e) { return 'error: ' + e.message; }

@@ -61,6 +61,7 @@ class NativeBackgroundEngine(
     @Volatile private var connected = false
     @Volatile private var startedAtMs = 0L
     @Volatile private var currentStatus = NativeBackgroundStatus()
+    @Volatile private var sawLatched = false
 
     val isActive: Boolean get() = active
 
@@ -70,6 +71,7 @@ class NativeBackgroundEngine(
             return
         }
         active = true
+        sawLatched = false
         connected = false
         startedAtMs = System.currentTimeMillis()
         updateStatus(NativeBackgroundStatus(active = true, connected = false, state = LatchState.REQUESTING, startedAtMs = startedAtMs, message = "Connecting…"))
@@ -153,8 +155,11 @@ class NativeBackgroundEngine(
         snapshotJob = s.launch {
             latch.snapshot.collectLatest { snap ->
                 emitCurrent(snap.state, snap.clipsSaved, snap.clipsFailed, snap.message)
-                // If auto-release timer stopped the latch while in background, clean up
-                if (startedLatch && !snap.latched && snap.state == LatchState.IDLE) {
+                if (snap.latched) sawLatched = true
+                // If auto-release timer stopped the latch while in background, clean up.
+                // Only after the latch has actually been latched once: the initial IDLE snapshot
+                // replayed while start() is still opening the mic must not tear the engine down.
+                if (startedLatch && sawLatched && !snap.latched && snap.state == LatchState.IDLE) {
                     DiagnosticsLog.log(TAG, "latch stopped itself (${snap.message}); tearing down native engine")
                     stopInternal("engine-idle")
                 }

@@ -12,6 +12,7 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.PowerManager
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -49,6 +50,13 @@ class KeepAliveService : Service() {
     @Volatile private var resumePageLatchOnUnlock = false
     @Volatile private var handoffInProgress = false
     @Volatile private var handbackGeneration = 0
+    /** Last time the page reported latched=true (elapsedRealtime). Used when the lock-screen report races the watcher. */
+    @Volatile private var lastPageLatchedAtMs = 0L
+    @Volatile private var lastPageLatchMode = ""
+    @Volatile private var activityResumed = false
+    /** Set when the user explicitly released the latch; cleared when the page reports a new latch. */
+    @Volatile private var userReleased = false
+    @Volatile private var sawUnlatchedAfterRelease = false
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -58,7 +66,9 @@ class KeepAliveService : Service() {
                     maybeTakeoverNative("screen-off")
                 }
                 Intent.ACTION_SCREEN_ON -> {
-                    DiagnosticsLog.log(TAG, "ACTION_SCREEN_ON received (nativeActive=${nativeEngine.isActive})")
+                    DiagnosticsLog.log(TAG, "ACTION_SCREEN_ON received (nativeActive=${nativeEngine.isActive} activityResumed=$activityResumed)")
+                    // If the activity already resumed while the screen was still off, hand back now.
+                    if (activityResumed && isScreenInteractive()) maybeHandbackToWebView()
                 }
             }
         }
@@ -88,6 +98,8 @@ class KeepAliveService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 DiagnosticsLog.log(TAG, "notification Stop tapped")
+                userReleased = true
+                lastPageLatchedAtMs = 0L
                 resumePageLatchOnUnlock = false
                 handbackGeneration += 1
                 serviceScope.launch {
@@ -113,17 +125,22 @@ class KeepAliveService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_ACTIVITY_STOPPED -> {
-                DiagnosticsLog.log(TAG, "activity stopped (pageLatched=${state.latched} mode=${state.mode} nativeActive=${nativeEngine.isActive})")
+                activityResumed = false
+                DiagnosticsLog.log(TAG, "activity stopped (pageLatched=${state.latched} mode=${state.mode} nativeActive=${nativeEngine.isActive} interactive=${isScreenInteractive()})")
                 maybeTakeoverNative("activity-stopped")
                 if (!inForeground) startInForeground()
                 return START_STICKY
             }
             ACTION_ACTIVITY_RESUMED -> {
-                DiagnosticsLog.log(TAG, "activity resumed (nativeActive=${nativeEngine.isActive} resumePageLatch=$resumePageLatchOnUnlock)")
+                activityResumed = true
+                DiagnosticsLog.log(TAG, "activity resumed (nativeActive=${nativeEngine.isActive} resumePageLatch=$resumePageLatchOnUnlock interactive=${isScreenInteractive()})")
                 startInForeground()
                 locks.acquire()
                 running = true
-                maybeHandbackToWebView()
+                // Real phones can resume the activity while the screen is still off (lock-screen
+                // transitions). Handing back then would stop native and re-latch a frozen page.
+                if (isScreenInteractive()) maybeHandbackToWebView()
+                else DiagnosticsLog.log(TAG, "activity resumed while screen off: keeping native background latch")
                 return START_STICKY
             }
         }
@@ -133,12 +150,30 @@ class KeepAliveService : Service() {
         return START_STICKY
     }
 
+    private fun isScreenInteractive(): Boolean {
+        return try {
+            (getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive
+        } catch (_: Exception) {
+            true
+        }
+    }
+
     private fun maybeTakeoverNative(trigger: String) {
         if (nativeEngine.isActive || handoffInProgress) return
         val s = state
         val a = auth
-        if (!s.latched || s.mode != "latch") {
-            DiagnosticsLog.log(TAG, "skip native takeover ($trigger): latched=${s.latched} mode=${s.mode}")
+        val now = android.os.SystemClock.elapsedRealtime()
+        // A user release is final until the page reports a new latch.
+        if (userReleased) {
+            DiagnosticsLog.log(TAG, "skip native takeover ($trigger): user released the latch")
+            return
+        }
+        val latchedNow = s.latched && s.mode == "latch"
+        // The page may already have released for the handoff (or the watcher report may lag);
+        // trust a recent latched report.
+        val latchedRecently = !s.latched && lastPageLatchMode == "latch" && now - lastPageLatchedAtMs < 3000L
+        if (!latchedNow && !latchedRecently) {
+            DiagnosticsLog.log(TAG, "skip native takeover ($trigger): latched=${s.latched} mode=${s.mode} lastLatchAgeMs=${if (lastPageLatchedAtMs > 0) now - lastPageLatchedAtMs else -1}")
             return
         }
         if (a.token.isBlank()) {
@@ -147,14 +182,23 @@ class KeepAliveService : Service() {
         }
         handoffInProgress = true
         resumePageLatchOnUnlock = true
-        DiagnosticsLog.log(TAG, "starting WebView -> Native handoff ($trigger) room=${a.roomName} (${a.roomId})")
+        DiagnosticsLog.log(TAG, "starting WebView -> Native handoff ($trigger) room=${a.roomName} (${a.roomId}) latchedNow=$latchedNow")
+        // Best effort: the page may be frozen. Native takeover does not depend on the page answering.
         MainActivity.handoffToNativeInPage()
         serviceScope.launch {
             try {
-                // Give the WebView ~450 ms to stop MediaRecorder and emit ptt:release
-                delay(450L)
-                if (!resumePageLatchOnUnlock) {
-                    DiagnosticsLog.log(TAG, "handoff aborted before native start")
+                // Give the WebView time to stop its recorder, release the floor and CLOSE ITS MIC.
+                // Many phones give silence (or an error) to a second recorder while the WebView mic is open.
+                delay(300L)
+                val deadline = android.os.SystemClock.elapsedRealtime() + 2500L
+                var micState = kotlinx.coroutines.withTimeoutOrNull(700L) { MainActivity.pageMicState() } ?: "unknown"
+                while (micState == "live" && android.os.SystemClock.elapsedRealtime() < deadline) {
+                    delay(150L)
+                    micState = kotlinx.coroutines.withTimeoutOrNull(700L) { MainActivity.pageMicState() } ?: "unknown"
+                }
+                DiagnosticsLog.log(TAG, "page mic before native start: $micState")
+                if (!resumePageLatchOnUnlock || userReleased) {
+                    DiagnosticsLog.log(TAG, "handoff aborted before native start (user released)")
                     return@launch
                 }
                 val cfg = NativeBackgroundConfig(
@@ -175,6 +219,9 @@ class KeepAliveService : Service() {
     /** The user released the latch / tapped UNLATCH in the page: stop native background latch and never resume it. */
     private fun onUserStopped() {
         DiagnosticsLog.log(TAG, "user stopped from page (nativeActive=${nativeEngine.isActive} resumePageLatch=$resumePageLatchOnUnlock handoff=$handoffInProgress)")
+        userReleased = true
+        sawUnlatchedAfterRelease = false
+        lastPageLatchedAtMs = 0L
         resumePageLatchOnUnlock = false
         handbackGeneration += 1
         // Do not wait for the page's next status report: locking the phone right now must not
@@ -191,6 +238,10 @@ class KeepAliveService : Service() {
 
     private fun maybeHandbackToWebView() {
         if (!nativeEngine.isActive && !resumePageLatchOnUnlock) return
+        if (!isScreenInteractive()) {
+            DiagnosticsLog.log(TAG, "handback deferred: screen is off")
+            return
+        }
         val shouldResume = resumePageLatchOnUnlock
         resumePageLatchOnUnlock = false
         val gen = ++handbackGeneration
@@ -352,6 +403,19 @@ class KeepAliveService : Service() {
         }
 
         fun updateState(s: PageState) {
+            val svc = instance
+            if (s.latched) {
+                svc?.lastPageLatchedAtMs = android.os.SystemClock.elapsedRealtime()
+                svc?.lastPageLatchMode = s.mode
+                // A new latch reported after a user release clears the release (unless it is a stale
+                // report that raced the release itself).
+                if (svc != null && svc.userReleased && svc.sawUnlatchedAfterRelease) {
+                    svc.userReleased = false
+                    DiagnosticsLog.log(TAG, "page latched again; user release cleared")
+                }
+            } else if (svc != null && svc.userReleased) {
+                svc.sawUnlatchedAfterRelease = true
+            }
             val changed = s.latched != state.latched || s.joined != state.joined || s.mode != state.mode || s.channel != state.channel
             state = s
             if (changed) instance?.refreshNotification()
