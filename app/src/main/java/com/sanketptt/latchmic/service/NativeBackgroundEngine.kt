@@ -194,10 +194,11 @@ class NativeBackgroundEngine(
         val latch = engine
         engine = null
         if (latch != null) {
+            // Do not block the handback on clip upload/transcription (can take many seconds): the segment
+            // is ended and the floor released first; uploads finish in the background before teardown.
             withTimeoutOrNull(8_000L) {
-                runCatching { latch.stop(reason) }
+                runCatching { latch.stop(reason, waitForSaves = false) }
             }
-            latch.destroy()
         }
 
         val sock = socket
@@ -208,8 +209,17 @@ class NativeBackgroundEngine(
         audio = null
         cap?.closeMic()
 
-        scope?.cancel()
+        val finishingScope = scope
         scope = null
+        if (finishingScope != null) {
+            finishingScope.launch {
+                withTimeoutOrNull(30_000L) { runCatching { latch?.awaitPendingSaves() } }
+                latch?.destroy()
+                finishingScope.cancel()
+            }
+        } else {
+            latch?.destroy()
+        }
         connected = false
         updateStatus(NativeBackgroundStatus(active = false))
     }

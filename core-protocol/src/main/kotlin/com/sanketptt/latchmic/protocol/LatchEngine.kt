@@ -75,6 +75,12 @@ class LatchEngine(
         socket.addListener(this)
     }
 
+    /** Suspends until clip uploads started by this engine have finished (used after a non-waiting stop). */
+    suspend fun awaitPendingSaves() {
+        val jobs = synchronized(pendingSaves) { pendingSaves.toList() }
+        jobs.forEach { runCatching { it.join() } }
+    }
+
     fun destroy() {
         socket.removeListener(this)
         retryJob?.cancel()
@@ -146,7 +152,7 @@ class LatchEngine(
         }
     }
 
-    suspend fun stop(reason: String = "unlatched") {
+    suspend fun stop(reason: String = "unlatched", waitForSaves: Boolean = true) {
         if (!latched && activeSegment == null) return
         val prevMode = mode
         latched = false
@@ -159,8 +165,10 @@ class LatchEngine(
         endSegment(reason)
         audio.closeMic()
 
-        val jobs = synchronized(pendingSaves) { pendingSaves.toList() }
-        jobs.forEach { runCatching { it.join() } }
+        if (waitForSaves) {
+            val jobs = synchronized(pendingSaves) { pendingSaves.toList() }
+            jobs.forEach { runCatching { it.join() } }
+        }
 
         mode = null
         val msg = when {
