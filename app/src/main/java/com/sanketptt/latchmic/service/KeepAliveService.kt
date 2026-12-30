@@ -11,6 +11,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.app.KeyguardManager
 import android.os.Build
 import android.os.PowerManager
 import android.os.IBinder
@@ -54,6 +55,10 @@ class KeepAliveService : Service() {
     @Volatile private var lastPageLatchedAtMs = 0L
     @Volatile private var lastPageLatchMode = ""
     @Volatile private var activityResumed = false
+    /** Hard session ownership: "page" or "native". While native, the page must not latch or take the floor. */
+    @Volatile private var owner = OWNER_PAGE
+    private var handbackJob: kotlinx.coroutines.Job? = null
+    private var ownerWatchJob: kotlinx.coroutines.Job? = null
     /** Set when the user explicitly released the latch; cleared when the page reports a new latch. */
     @Volatile private var userReleased = false
     @Volatile private var sawUnlatchedAfterRelease = false
@@ -62,13 +67,18 @@ class KeepAliveService : Service() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> {
+                    handbackJob?.cancel()
                     DiagnosticsLog.log(TAG, "ACTION_SCREEN_OFF received (pageLatched=${state.latched} mode=${state.mode} nativeActive=${nativeEngine.isActive})")
                     maybeTakeoverNative("screen-off")
                 }
                 Intent.ACTION_SCREEN_ON -> {
-                    DiagnosticsLog.log(TAG, "ACTION_SCREEN_ON received (nativeActive=${nativeEngine.isActive} activityResumed=$activityResumed)")
-                    // If the activity already resumed while the screen was still off, hand back now.
-                    if (activityResumed && isScreenInteractive()) maybeHandbackToWebView()
+                    DiagnosticsLog.log(TAG, "ACTION_SCREEN_ON received (nativeActive=${nativeEngine.isActive} activityResumed=$activityResumed keyguardLocked=${isKeyguardLocked()})")
+                    // Screen on is NOT user present (lock screen / AOD / notification shade). Only re-check.
+                    scheduleHandbackCheck("screen-on")
+                }
+                Intent.ACTION_USER_PRESENT -> {
+                    DiagnosticsLog.log(TAG, "ACTION_USER_PRESENT received (nativeActive=${nativeEngine.isActive} owner=$owner)")
+                    scheduleHandbackCheck("user-present")
                 }
             }
         }
@@ -86,6 +96,7 @@ class KeepAliveService : Service() {
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
         }
         ContextCompat.registerReceiver(this, screenReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
         instance = this
@@ -98,6 +109,8 @@ class KeepAliveService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 DiagnosticsLog.log(TAG, "notification Stop tapped")
+                setOwner(OWNER_PAGE, "notification-stop")
+                MainActivity.setPageOwnerPage()
                 userReleased = true
                 lastPageLatchedAtMs = 0L
                 resumePageLatchOnUnlock = false
@@ -139,8 +152,7 @@ class KeepAliveService : Service() {
                 running = true
                 // Real phones can resume the activity while the screen is still off (lock-screen
                 // transitions). Handing back then would stop native and re-latch a frozen page.
-                if (isScreenInteractive()) maybeHandbackToWebView()
-                else DiagnosticsLog.log(TAG, "activity resumed while screen off: keeping native background latch")
+                scheduleHandbackCheck("activity-resumed")
                 return START_STICKY
             }
         }
@@ -155,6 +167,64 @@ class KeepAliveService : Service() {
             (getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive
         } catch (_: Exception) {
             true
+        }
+    }
+
+    private fun isKeyguardLocked(): Boolean {
+        return try {
+            (getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isKeyguardLocked
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * User-present state: the activity is resumed, the screen is interactive AND the keyguard is gone.
+     * A real phone can resume the activity or turn the screen on while the keyguard is still showing
+     * (lock screen, AOD, raise-to-wake, notification shade); that must not hand the latch back.
+     */
+    private fun isUserPresent(): Boolean = activityResumed && isScreenInteractive() && !isKeyguardLocked()
+
+    private fun setOwner(newOwner: String, why: String) {
+        if (owner != newOwner) DiagnosticsLog.log(TAG, "session owner $owner -> $newOwner ($why)")
+        owner = newOwner
+        if (newOwner == OWNER_NATIVE) {
+            MainActivity.setPageOwnerNative()
+            startOwnerWatch()
+        } else {
+            ownerWatchJob?.cancel()
+            ownerWatchJob = null
+        }
+    }
+
+    /** While native owns the session, keep re-asserting owner=native in the page (covers page reloads). */
+    private fun startOwnerWatch() {
+        if (ownerWatchJob?.isActive == true) return
+        ownerWatchJob = serviceScope.launch {
+            while (owner == OWNER_NATIVE) {
+                delay(2000L)
+                // Only re-assert when the page drifted (e.g. reloaded and lost the flag), so a periodic
+                // re-assert can never race the unlock handback and re-block the page.
+                if (owner == OWNER_NATIVE && state.latched) {
+                    DiagnosticsLog.log(TAG, "page reports latched while owner=native; re-asserting owner=native")
+                    MainActivity.setPageOwnerNative()
+                }
+            }
+        }
+    }
+
+    /** Debounced handback: user-present conditions must hold continuously for HANDBACK_DEBOUNCE_MS. */
+    private fun scheduleHandbackCheck(trigger: String) {
+        if (owner != OWNER_NATIVE && !nativeEngine.isActive && !resumePageLatchOnUnlock) return
+        handbackJob?.cancel()
+        handbackJob = serviceScope.launch {
+            delay(HANDBACK_DEBOUNCE_MS)
+            if (!isUserPresent()) {
+                DiagnosticsLog.log(TAG, "handback deferred ($trigger): resumed=$activityResumed interactive=${isScreenInteractive()} keyguardLocked=${isKeyguardLocked()} owner=$owner")
+                return@launch
+            }
+            DiagnosticsLog.log(TAG, "user present ($trigger): resumed, interactive, keyguard unlocked; handing back")
+            maybeHandbackToWebView()
         }
     }
 
@@ -182,6 +252,8 @@ class KeepAliveService : Service() {
         }
         handoffInProgress = true
         resumePageLatchOnUnlock = true
+        handbackJob?.cancel()
+        setOwner(OWNER_NATIVE, "takeover $trigger")
         DiagnosticsLog.log(TAG, "starting WebView -> Native handoff ($trigger) room=${a.roomName} (${a.roomId}) latchedNow=$latchedNow")
         // Best effort: the page may be frozen. Native takeover does not depend on the page answering.
         MainActivity.handoffToNativeInPage()
@@ -219,6 +291,9 @@ class KeepAliveService : Service() {
     /** The user released the latch / tapped UNLATCH in the page: stop native background latch and never resume it. */
     private fun onUserStopped() {
         DiagnosticsLog.log(TAG, "user stopped from page (nativeActive=${nativeEngine.isActive} resumePageLatch=$resumePageLatchOnUnlock handoff=$handoffInProgress)")
+        handbackJob?.cancel()
+        setOwner(OWNER_PAGE, "user-stopped-in-page")
+        MainActivity.setPageOwnerPage()
         userReleased = true
         sawUnlatchedAfterRelease = false
         lastPageLatchedAtMs = 0L
@@ -242,6 +317,10 @@ class KeepAliveService : Service() {
             DiagnosticsLog.log(TAG, "handback deferred: screen is off")
             return
         }
+        if (!isUserPresent()) {
+            DiagnosticsLog.log(TAG, "handback deferred: keyguard locked or activity not resumed (resumed=$activityResumed keyguardLocked=${isKeyguardLocked()})")
+            return
+        }
         val shouldResume = resumePageLatchOnUnlock
         resumePageLatchOnUnlock = false
         val gen = ++handbackGeneration
@@ -250,6 +329,7 @@ class KeepAliveService : Service() {
             if (nativeEngine.isActive) {
                 nativeEngine.stop("unlock-handback")
             }
+            setOwner(OWNER_PAGE, "unlock-handback")
             if (shouldResume) {
                 delay(300L)
                 if (gen != handbackGeneration) {
@@ -369,6 +449,9 @@ class KeepAliveService : Service() {
         const val ACTION_SHUTDOWN = "com.sanketptt.latchmic.SHUTDOWN"
         const val ACTION_ACTIVITY_STOPPED = "com.sanketptt.latchmic.ACTIVITY_STOPPED"
         const val ACTION_ACTIVITY_RESUMED = "com.sanketptt.latchmic.ACTIVITY_RESUMED"
+        const val OWNER_PAGE = "page"
+        const val OWNER_NATIVE = "native"
+        const val HANDBACK_DEBOUNCE_MS = 1500L
 
         @Volatile private var state = PageState()
         @Volatile private var auth = AuthSnapshot()

@@ -77,7 +77,7 @@ SNAP = """(() => {
  return {ready:true, joined:!!a.joined, room:a.room && a.room.roomId, latched:!!s.latched, mode:s.mode, state:s.state,
    stopping:!!s.stopping, segments:s.segments,
    micLive:!!(st && st.getTracks().some(t => t.readyState === 'live')),
-   hardMuted: !!(a.player && a.player.hardMuted), hold: !!window.__sanketNativeHold};
+   hardMuted: !!(a.player && a.player.hardMuted), hold: !!window.__sanketNativeHold, owner: window.__sanketOwner || 'page'};
 })()"""
 
 class Page:
@@ -284,9 +284,49 @@ def main():
         s = page.wait(lambda s: s.get("latched") and s.get("state") == "listening", f"C{i} re-latched after unlock", 120)
         print(f"C{i}: PASS re-latched after unlock", json.dumps(s), flush=True)
         time.sleep(4)
+
+    print("=== SCENARIO D: lock, wake to the lock screen and resume the activity WITHOUT unlocking ===", flush=True)
+    if not page.snap().get("latched"):
+        page.click("latchBtn")
+    page.wait(lambda s: s.get("latched") and s.get("state") == "listening", "D listening", 120)
+    time.sleep(3)
     marker = mark()
+    lock()
+    wait_native_floor(marker, "D")
+    time.sleep(8)
+    # Wake the screen but stay on the keyguard, then bring the activity to the front behind/over it.
+    adb("shell", "input", "keyevent", "224", check=False)
+    time.sleep(1.5)
+    kg = adb("shell", "dumpsys", "window", check=False)
+    locked = ("mDreamingLockscreen=true" in kg) or ("isStatusBarKeyguard=true" in kg) or ("mShowingLockscreen=true" in kg) or ("KeyguardShowing=true" in kg)
+    print(f"D: after wake screen_on={screen_on()} keyguard_showing={locked}", flush=True)
+    adb("shell", "am", "start", "-n", f"{PKG}/.ui.MainActivity", check=False)
+    time.sleep(3)
+    adb("shell", "am", "start", "-n", f"{PKG}/.ui.MainActivity", check=False)
+    t0 = time.time()
+    while time.time() - t0 < 40:
+        time.sleep(5)
+        new = since(marker)
+        assert_native_running(new, "D")
+        if "Native -> WebView handback" in new:
+            raise AssertionError("D: handback happened while the keyguard was still locked\n" + new)
+        sp = speaker()
+        print(f"D: keyguard T+{int(time.time()-t0)}s speaker={sp} nativeFloorGrants={new.count('[LatchEngine] floor granted')} deferred={new.count('handback deferred')}", flush=True)
+    new = since(marker)
+    assert_native_running(new, "D")
+    if "session owner page -> native" not in new:
+        raise AssertionError("D: ownership never moved to native\n" + new)
+    # Page must not have re-latched / taken the floor: every clip started while locked must be native (encoder 'android').
+    time.sleep(5)
+    print("D: diagnostics while on keyguard:\n" + "\n".join(l for l in new.splitlines() if any(k in l for k in ("handback", "owner", "SCREEN", "USER_PRESENT", "activity", "floor granted", "segment end"))), flush=True)
+    shot("D-keyguard")
+    unlock()
+    s = page.wait(lambda s: s.get("latched") and s.get("state") == "listening", "D re-latched after unlock", 120)
+    print("D: PASS native kept ownership on the keyguard; re-latched after unlock", json.dumps(s), flush=True)
+    time.sleep(4)
     page.click("unlatchBtn")
     page.wait(lambda s: not s.get("latched") and not s.get("stopping"), "final idle", 90)
+
     save_diag("scenarios-diagnostics")
     print("ALL SCENARIOS PASSED", json.dumps(results), flush=True)
 

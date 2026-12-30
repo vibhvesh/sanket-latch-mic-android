@@ -82,6 +82,63 @@ object PageScripts {
     }, 400);
   } catch (e) {}
 
+  // 2c) Ownership guard. While the native background engine owns the latch session (owner=native),
+  // the page must never latch or request the floor by itself: not on a socket reconnect
+  // (connect handler calls requestFloor when latched), not on a queued tap, not on any resume path.
+  // Only the native side may hand ownership back (RESUME_FROM_NATIVE sets owner=page first).
+  try {
+    window.__sanketOwner = window.__sanketOwner || 'page';
+    var ownerNative = function () { return window.__sanketOwner === 'native'; };
+    var nativeLog = function (m) { try { console.log('[sanket-native-guard] ' + m); } catch (e) {} };
+    var forcePageOff = function (why) {
+      try {
+        var a = window.latchMic, l = a && a.latch;
+        if (!l) return;
+        if (l.latched || l.segment || l.requesting) {
+          nativeLog('owner=native: stopping page latch (' + why + ')');
+          l.latched = false;
+          clearTimeout(l.retryTimer); l.retryTimer = null;
+          Promise.resolve(l.stop('native-owner')).catch(function () {});
+        }
+      } catch (e) {}
+    };
+    window.__sanketForcePageOff = forcePageOff;
+    var installedFor = null;
+    var installGuard = function () {
+      try {
+        var a = window.latchMic, l = a && a.latch;
+        if (!l || installedFor === l) return;
+        installedFor = l;
+        var wrap = function (name) {
+          var orig = l[name];
+          if (typeof orig !== 'function') return;
+          l[name] = function () {
+            if (ownerNative()) {
+              nativeLog('blocked ' + name + ' while owner=native');
+              forcePageOff('blocked ' + name);
+              return Promise.resolve();
+            }
+            return orig.apply(this, arguments);
+          };
+        };
+        wrap('start');
+        wrap('latchOn');
+        wrap('requestFloor');
+        nativeLog('latch guard installed');
+      } catch (e) {}
+    };
+    window.__sanketSetOwner = function (o) {
+      window.__sanketOwner = (o === 'native') ? 'native' : 'page';
+      installGuard();
+      if (ownerNative()) { window.__sanketNativeHold = true; forcePageOff('owner set native'); }
+      return window.__sanketOwner;
+    };
+    setInterval(function () {
+      installGuard();
+      if (ownerNative()) forcePageOff('watchdog');
+    }, 500);
+  } catch (e) {}
+
   // 3) State + auth watcher -> SanketNative bridge.
   var last = '';
   var lastAuth = '';
@@ -142,6 +199,7 @@ object PageScripts {
     var a = window.latchMic;
     var l = a && a.latch;
     window.__sanketNativeHold = false;
+    window.__sanketOwner = 'page';
     if (l && (l.latched || l.segment || l.stopping)) { (l.unlatch ? l.unlatch('native-stop') : l.stop('native-stop')); return 'stopped'; }
     return 'idle';
   } catch (e) { return 'error: ' + e.message; }
@@ -158,6 +216,7 @@ object PageScripts {
 (function () {
   try {
     window.__sanketNativeHold = true;
+    window.__sanketOwner = 'native';
     window.__sanketHandoffAt = Date.now();
     var a = window.latchMic;
     var l = a && a.latch;
@@ -172,7 +231,10 @@ object PageScripts {
       try { if (l.onMicStream) l.onMicStream(null); } catch (e) {}
     };
     var wasActive = !!(l.latched || l.segment || l.stopping);
-    if (l.latched) { l.stop('native-handoff'); }
+    // Fully off right away so a socket reconnect during the stop cannot request the floor.
+    l.latched = false;
+    try { clearTimeout(l.retryTimer); l.retryTimer = null; } catch (e) {}
+    if (wasActive) { l.stop('native-handoff'); }
     // Close the mic once the page recorder has finished the segment (or after 1.5 s).
     var tries = 0;
     var iv = setInterval(function () {
@@ -210,6 +272,7 @@ object PageScripts {
     var a = window.latchMic;
     var l = a && a.latch;
     window.__sanketNativeHold = false;
+    window.__sanketOwner = 'page';
     if (l && !l.latched) { l.latchOn(); return 're-latched'; }
     return l && l.latched ? 'already-latched' : 'no-latch';
   } catch (e) { return 'error: ' + e.message; }
@@ -222,4 +285,18 @@ object PageScripts {
   try { var p = window.latchMic && window.latchMic.player; if (p && p.unlock) p.unlock(); } catch (e) {}
 })();
 """.trimIndent()
+
+    /** Returns the page-side owner flag and latch state: "owner|latched|state". */
+    val OWNER_STATE = """
+(function () {
+  try {
+    var l = window.latchMic && window.latchMic.latch;
+    return (window.__sanketOwner || 'page') + '|' + !!(l && l.latched) + '|' + ((l && l.state) || '');
+  } catch (e) { return 'error'; }
+})();
+""".trimIndent()
+
+    /** Re-assert owner=native in the page (e.g. after a page reload while locked). */
+    val SET_OWNER_NATIVE = "(function(){ try { return window.__sanketSetOwner ? window.__sanketSetOwner('native') : 'no-guard'; } catch (e) { return 'error'; } })();"
+    val SET_OWNER_PAGE = "(function(){ try { window.__sanketOwner = 'page'; window.__sanketNativeHold = false; return 'page'; } catch (e) { return 'error'; } })();"
 }

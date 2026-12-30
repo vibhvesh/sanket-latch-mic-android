@@ -184,6 +184,22 @@ class MainActivity : AppCompatActivity() {
             // If the renderer is frozen and never answers, the caller must not hang: handled by timeout below.
         }
 
+        /** Re-assert owner=native in the page (used while the native engine owns the session). */
+        fun setPageOwnerNative() {
+            val a = instance ?: return
+            a.runOnUiThread {
+                a.webView.evaluateJavascript(PageScripts.SET_OWNER_NATIVE) { r ->
+                    if (r == null || !r.contains("native")) DiagnosticsLog.log(TAG, "set owner native in page -> $r")
+                }
+            }
+        }
+
+        /** Give ownership back to the page without re-latching (user stopped / session ended). */
+        fun setPageOwnerPage() {
+            val a = instance ?: return
+            a.runOnUiThread { a.webView.evaluateJavascript(PageScripts.SET_OWNER_PAGE, null) }
+        }
+
         /** Called by KeepAliveService after unlock: re-latch the page so UI stays continuous. */
         fun resumeLatchInPage() {
             val a = instance ?: return
