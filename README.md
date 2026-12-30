@@ -1,28 +1,29 @@
 # Sanket Latch Mic (Android)
 
-Standalone native Kotlin Android app for **Sanket PTT** that keeps capturing the phone's microphone and transmitting to a relay channel (default: `VIRTUAL`) even while the phone screen is **locked**.
+## v2.0.0: WebView wrapper around the web Latch Mic page
 
-Built specifically so audio playing on the same phone (for example YouTube Premium playing while locked) is captured and transmitted continuously without Android suspending the mic.
+v2 shows the existing web page **https://vibhvesh.github.io/sanket-latch-mic/** full-screen inside a WebView, so the interface, latch behaviour, live audio to listeners, in-page playback and live transcripts are exactly the web version. Native code only keeps the page, its microphone and playback running while the phone is locked.
 
-## Architecture (Modular)
+The v1 native UI and protocol code (`ui/TranscriptAdapter`, `service/LatchForegroundService`, `audio/`, `storage/`, `:core-protocol`) is still in the repo but is not used or declared in the manifest.
 
-- `:core-protocol` (pure Kotlin/JVM library, unit-tested without Android):
-  - `RelayConfig` — relay URL, channel defaults, 57 s segment margin, retry timings
-  - `RelayApiClient` — REST client (`/api/auth/login`, `/api/rooms`, `/api/rooms/{id}/join`, `/api/transcription`, `/api/rooms/{id}/clips`)
-  - `RelaySocketClient` — Socket.IO v4 client (`room:join`, `ptt:request`, `ptt:release`, speaker/clip events)
-  - `LatchEngine` — transmit state machine (PTT hold + Latch toggle, 57 s auto-resegment, configurable auto-release, busy retry backoff)
-  - `WavEncoder` — 16 kHz mono 16-bit PCM -> WAV + Base64
-  - `TranscriptFilter` — hides duplicate same-script translations
-- `:app` (Android application, minSdk 26, targetSdk 34):
-  - `storage/AuthStore` — encrypted token & preferences storage
-  - `audio/AudioCaptureEngine` — native `AudioRecord` (`UNPROCESSED` -> `VOICE_RECOGNITION` -> `MIC`) with AEC/NS/AGC explicitly disabled in Latch mode
-  - `service/LatchForegroundService` — `foregroundServiceType="microphone"` service owning the socket, mic, `PARTIAL_WAKE_LOCK`, `WifiLock`, and persistent notification with a **Stop Latch** button
-  - `service/TranscriptPoller` — polls room clips every 4 s + instant refresh on `clip:saved`
-  - `ui/MainActivity` + `ui/TranscriptAdapter` — login, channel picker, big Hold-to-Talk PTT button + Latch Mic toggle beside it, VU meter, battery optimization exemption prompt, live transcripts, and debug log
+### Modules (`app/src/main/java/com/sanketptt/latchmic/`)
+
+- `ui/MainActivity`: full-screen WebView host. Never calls `webView.onPause()` / `pauseTimers()`. Back goes back in WebView history or moves the task to the back. Starts the keep-alive service while visible.
+- `web/WebConfig`: page URL constant, allowed hosts, bridge name.
+- `web/WebViewSetup`: WebView settings (JS, DOM storage, autoplay without gesture, no mixed content), renderer priority IMPORTANT and not waived, cookies, `AUDIO_CAPTURE` permission grant for the page once RECORD_AUDIO is granted, document-start injection.
+- `web/PageScripts`: JavaScript injected by the app (the web repo is unchanged):
+  - harmless dummy Screen Wake Lock for the page,
+  - login persistence: the page keeps its token in sessionStorage, mirrored to localStorage and restored on the next app start; cleared on Sign out,
+  - state watcher that calls the bridge.
+- `web/NativeBridge`: `window.SanketNative` with `latchState(boolean)` and `status(json)`.
+- `service/KeepAliveService`: foreground service `microphone|mediaPlayback`, persistent notification with a **Stop** action that releases the latch inside the page.
+- `power/KeepAliveLocks`: PARTIAL_WAKE_LOCK + WifiLock while the service runs.
+- `permissions/AppPermissions`: runtime mic/notification permissions and a one-time battery-optimisation exemption request.
+
+Same package id (`com.sanketptt.latchmic`) and signing key as v1, so v2 installs as an update.
 
 ## Build
 
 ```bash
-./gradlew :core-protocol:test
-./gradlew :app:assembleDebug
+./gradlew :app:assembleRelease   # needs keystore.properties + release.jks (not committed)
 ```
