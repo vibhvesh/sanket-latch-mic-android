@@ -57,9 +57,24 @@ def lock():
         raise AssertionError("screen did not turn off")
     print("screen LOCKED", flush=True)
 
+PIN = "1234"
+PIN_ENABLED = False
+
+def keyguard_locked():
+    out = adb("shell", "dumpsys", "window", check=False)
+    kg = adb("shell", "dumpsys", "keyguard", check=False)
+    return ("isKeyguardShowing=true" in kg) or ("mShowingLockscreen=true" in kg) or ("isStatusBarKeyguard=true" in out) \
+        or ("mDreamingLockscreen=true" in out) or ("KeyguardShowing=true" in out) or ("showing=true" in kg and "secure" in kg)
+
 def unlock():
     adb("shell", "input", "keyevent", "224", check=False)
     time.sleep(1)
+    if PIN_ENABLED:
+        adb("shell", "input", "swipe", "540", "1800", "540", "600", "300", check=False)
+        time.sleep(1)
+        adb("shell", "input", "text", PIN, check=False)
+        adb("shell", "input", "keyevent", "66", check=False)
+        time.sleep(1.5)
     adb("shell", "wm", "dismiss-keyguard", check=False)
     adb("shell", "input", "keyevent", "82", check=False)
     time.sleep(2)
@@ -290,6 +305,12 @@ def main():
         page.click("latchBtn")
     page.wait(lambda s: s.get("latched") and s.get("state") == "listening", "D listening", 120)
     time.sleep(3)
+    # Give the emulator a secure (PIN) keyguard so waking the screen lands on the lock screen.
+    global PIN_ENABLED
+    out = adb("shell", "locksettings", "set-pin", PIN, check=False)
+    PIN_ENABLED = True
+    print("D: locksettings set-pin ->", out.strip(), flush=True)
+    time.sleep(1)
     marker = mark()
     lock()
     wait_native_floor(marker, "D")
@@ -299,7 +320,11 @@ def main():
     time.sleep(1.5)
     kg = adb("shell", "dumpsys", "window", check=False)
     locked = ("mDreamingLockscreen=true" in kg) or ("isStatusBarKeyguard=true" in kg) or ("mShowingLockscreen=true" in kg) or ("KeyguardShowing=true" in kg)
+    locked = locked or keyguard_locked()
     print(f"D: after wake screen_on={screen_on()} keyguard_showing={locked}", flush=True)
+    print("D: keyguard dump:", " | ".join(l.strip() for l in adb("shell", "dumpsys", "keyguard", check=False).splitlines()[:6]), flush=True)
+    if not locked:
+        raise AssertionError("D: keyguard is not showing after wake; cannot simulate the lock screen")
     adb("shell", "am", "start", "-n", f"{PKG}/.ui.MainActivity", check=False)
     time.sleep(3)
     adb("shell", "am", "start", "-n", f"{PKG}/.ui.MainActivity", check=False)
@@ -323,6 +348,8 @@ def main():
     unlock()
     s = page.wait(lambda s: s.get("latched") and s.get("state") == "listening", "D re-latched after unlock", 120)
     print("D: PASS native kept ownership on the keyguard; re-latched after unlock", json.dumps(s), flush=True)
+    print("D: locksettings clear ->", adb("shell", "locksettings", "clear", "--old", PIN, check=False).strip(), flush=True)
+    PIN_ENABLED = False
     time.sleep(4)
     page.click("unlatchBtn")
     page.wait(lambda s: not s.get("latched") and not s.get("stopping"), "final idle", 90)
