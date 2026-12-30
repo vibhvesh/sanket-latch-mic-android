@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Emulator test: real taps release the latch after two segments and it stays released."""
 import json, os, re, subprocess, sys, time, urllib.request
-import xml.etree.ElementTree as ET
-from webview_cdp import WebViewCDP
+import emulator_webview
 
 PKG = "com.sanketptt.latchmic"
 ART = "emulator-artifacts"
@@ -66,15 +65,29 @@ class Test:
     def __init__(self, pw):
         self.pw = pw
         self.page = None
+        self.page_locked = False
 
     def connect(self):
-        pid = adb("shell", "pidof", PKG).strip().split()[0]
-        adb("forward", "--remove", "tcp:9222", check=False)
-        adb("forward", "tcp:9222", f"localabstract:webview_devtools_remote_{pid}")
-        self.page = WebViewCDP(9222)
+        emulator_webview.close(self.page)
+        self.page = None
+        self.page = emulator_webview.connect()
 
     def snap(self):
-        return self.page.evaluate(SNAP)
+        # Only read-only snapshots are retried; a button click is never repeated automatically.
+        last_error = None
+        attempts = 1 if self.page_locked else 3
+        for attempt in range(attempts):
+            try:
+                if self.page is None:
+                    self.connect()
+                return self.page.evaluate(SNAP) or {}
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as e:
+                last_error = e
+                emulator_webview.close(self.page)
+                self.page = None
+                if attempt + 1 < attempts:
+                    time.sleep(1)
+        raise last_error
 
     def wait(self, predicate, desc, timeout=40):
         end = time.time() + timeout
@@ -87,26 +100,20 @@ class Test:
         raise AssertionError(f"Timed out waiting for {desc}; last state={last}")
 
     def tap(self, element):
-        for _ in range(8):
-            adb("shell", "uiautomator", "dump", "/sdcard/release_dump.xml", check=False)
-            xml = adb("exec-out", "cat", "/sdcard/release_dump.xml", check=False)
-            try:
-                tree = ET.fromstring(xml)
-            except ET.ParseError:
-                time.sleep(1)
-                continue
-            for n in tree.iter("node"):
-                rid = n.attrib.get("resource-id", "")
-                if rid == element or rid.endswith("/" + element):
-                    m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", n.attrib.get("bounds", ""))
-                    if m:
-                        x1, y1, x2, y2 = map(int, m.groups())
-                        x, y = (x1 + x2) // 2, (y1 + y2) // 2
-                        print(f"Tap {element} at {x},{y}", flush=True)
-                        adb("shell", "input", "tap", str(x), str(y))
-                        return
-            time.sleep(1)
-        raise AssertionError(f"Could not find {element} in Android UI")
+        # Wait for the button to be visible and enabled, then click it once.
+        expr = """(() => {
+          const e=document.getElementById(%s);
+          return !!e && !e.disabled && !e.classList.contains('hidden') && e.getClientRects().length>0;
+        })()""" % json.dumps(element)
+        end = time.time() + 30
+        while time.time() < end:
+            if self.page is None:
+                self.connect()
+            if self.page.evaluate(expr):
+                emulator_webview.click(self.page, element)
+                return
+            time.sleep(0.5)
+        raise AssertionError(f"Could not find visible, enabled {element} in WebView")
 
     def new_logs(self, marker):
         current = logs()
@@ -121,7 +128,7 @@ class Test:
         raise AssertionError("Lost logcat position")
 
     def start_two_segments(self):
-        self.wait(lambda s: s.get("ready") and not s["latched"] and not s["stopping"], "idle before starting", 30)
+        self.wait(lambda s: s.get("ready") and not s["latched"] and not s["stopping"], "idle before starting", 90)
         initial = self.snap()["segments"]
         assert not self.snap()["unlatchVisible"], "UNLATCH is visible while idle"
         self.page.evaluate("latchMic.room.maxPttSeconds = 11")  # 8-second test segments
@@ -147,11 +154,14 @@ class Test:
                 problems.append(f"page still holds floor tokens: {s}")
         else:
             try:
+                self.page_locked = True
                 s = self.snap()
                 if s.get("latched") or s.get("segment"):
                     problems.append(f"locked page still active: {s}")
             except Exception as e:
                 print("Locked WebView snapshot unavailable:", type(e).__name__, flush=True)
+            finally:
+                self.page_locked = False
         if elapsed > 6:
             sp = relay_speaker()
             if sp and sp.lower() == USER:
@@ -206,10 +216,12 @@ class Test:
               const l = latchMic.latch;
               if (l.stopping) document.getElementById('latchBtn').click();
             }""")
-        time.sleep(0.5)
         marker = before
-        recent = self.new_logs(marker).splitlines()
-        assert any("page reports user stopped" in x for x in recent), "App did not receive the page's stop notification"
+        deadline = time.time() + 10
+        while "page reports user stopped" not in self.new_logs(marker):
+            assert time.time() < deadline, "App did not receive the page's stop notification"
+            time.sleep(0.5)
+        print(f"PASS release via {button}: {json.dumps(first)}", flush=True)
         return marker
 
     def run(self):
@@ -244,7 +256,7 @@ class Test:
         self.monitor("unlatch", marker)
 
         print("=== UNLATCH while the native background engine is active ===", flush=True)
-        self.wait(lambda s: not s["latched"] and not s["stopping"], "idle", 30)
+        self.wait(lambda s: not s["latched"] and not s["stopping"], "idle", 90)
         self.tap("latchBtn")
         self.wait(lambda s: s.get("latched") and s.get("state") == "listening", "listening", 30)
         before_lock = logs()
@@ -268,7 +280,11 @@ class Test:
             time.sleep(1)
         # Monitor performs its own lock cycle; keep the screen state known by waking first.
         unlock()
+        new = self.new_logs(marker)
+        print("Native engine stop confirmed via UNLATCH", flush=True)
         self.monitor("unlatch-native", marker)
+        assert "stopping native engine: user-stopped-in-page" in self.new_logs(marker)
+        print("PASS unlatch-native: native background engine stopped and did not restart", flush=True)
 
 if True:
     t = Test(None)

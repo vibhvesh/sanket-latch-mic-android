@@ -82,7 +82,7 @@ class WebViewCDP:
         self._send(json.dumps({
             "id": self.seq,
             "method": "Runtime.evaluate",
-            "params": {"expression": e, "returnByValue": True, "awaitPromise": True}
+            "params": {"expression": e, "returnByValue": True, "awaitPromise": True, "userGesture": True}
         }).encode())
         while True:
             msg = json.loads(self._receive())

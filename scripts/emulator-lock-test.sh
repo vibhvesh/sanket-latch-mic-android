@@ -81,105 +81,8 @@ print("Test channel is free:", os.environ["TEST_ROOM"])
 PYGUARD
 adb shell am start -n "$PKG/.ui.MainActivity" --es debugRoom "$TEST_ROOM"
 
-find_node_center() {
-  local target="$1"
-  adb shell uiautomator dump /sdcard/window_dump.xml >/dev/null 2>&1 || return 1
-  adb pull /sdcard/window_dump.xml /tmp/window_dump.xml >/dev/null 2>&1 || return 1
-  python3 - "$target" <<'PY'
-import re, sys, subprocess, xml.etree.ElementTree as ET
-target = sys.argv[1]
-tree = ET.parse("/tmp/window_dump.xml")
-nodes = list(tree.iter("node"))
-# Dismiss only the emulator launcher's own ANR dialog.
-if any(n.attrib.get("text", "").startswith("Pixel Launcher") and "responding" in n.attrib.get("text", "") for n in nodes):
-    for n in nodes:
-        if n.attrib.get("resource-id") == "android:id/aerr_wait":
-            m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", n.attrib.get("bounds", ""))
-            if m:
-                x1, y1, x2, y2 = map(int, m.groups())
-                subprocess.run(["adb", "shell", "input", "tap", str((x1+x2)//2), str((y1+y2)//2)], check=False)
-    sys.exit(1)
-for node in tree.iter("node"):
-    rid = node.attrib.get("resource-id", "")
-    txt = node.attrib.get("text", "")
-    desc = node.attrib.get("content-desc", "")
-    if rid == target or rid.endswith("/" + target) or txt == target or desc == target:
-        bounds = node.attrib.get("bounds", "")
-        m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", bounds)
-        if m:
-            x1, y1, x2, y2 = map(int, m.groups())
-            print((x1 + x2) // 2, (y1 + y2) // 2)
-            sys.exit(0)
-sys.exit(1)
-PY
-}
+python3 scripts/emulator_webview.py start
 
-echo "=== 5. Waiting for WebView UI ==="
-LOGIN_COORDS=""
-LATCH_COORDS=""
-for i in $(seq 1 30); do
-  if LOGIN_COORDS=$(find_node_center "loginId"); then
-    echo "Found loginId at $LOGIN_COORDS"
-    break
-  fi
-  if LATCH_COORDS=$(find_node_center "latchBtn"); then
-    echo "Already logged in, found latchBtn at $LATCH_COORDS"
-    break
-  fi
-  sleep 2
-done
-adb exec-out screencap -p > "$ART/screen-01-launched.png" || true
-
-if [ -n "$LOGIN_COORDS" ]; then
-  echo "=== 6. Logging in via WebView form ==="
-  adb shell input tap $LOGIN_COORDS
-  sleep 1
-  adb shell input text "$TEST_RELAY_EMAIL"
-  sleep 1
-  PW_COORDS=$(find_node_center "loginPw")
-  adb shell input tap $PW_COORDS
-  sleep 1
-  adb shell input text "$TEST_RELAY_PASSWORD"
-  sleep 1
-  adb shell input keyevent 111 || true
-  sleep 1
-  BTN_COORDS=$(find_node_center "loginBtn" || find_node_center "Sign in")
-  adb shell input tap $BTN_COORDS
-  sleep 3
-fi
-
-echo "=== 7. Waiting for channel join ==="
-for i in $(seq 1 25); do
-  if adb logcat -d -s SanketDiag:V | grep -q "joined=true"; then
-    echo "Joined $TEST_ROOM!"
-    break
-  fi
-  sleep 2
-done
-
-echo "=== 8. Tapping Latch Mic ==="
-LATCH_COORDS=""
-for i in $(seq 1 15); do
-  if LATCH_COORDS=$(find_node_center "latchBtn"); then
-    break
-  fi
-  sleep 2
-done
-if [ -z "$LATCH_COORDS" ]; then
-  echo "ERROR: Could not find latchBtn in UI hierarchy"
-  cp /tmp/window_dump.xml "$ART/window_dump_fail.xml" || true
-  exit 1
-fi
-echo "Tapping latchBtn at $LATCH_COORDS"
-adb shell input tap $LATCH_COORDS
-
-for i in $(seq 1 20); do
-  if adb logcat -d -s SanketDiag:V | grep -q "latched=true mode=latch state=listening"; then
-    echo "WebView latch is LISTENING!"
-    break
-  fi
-  sleep 2
-done
 adb exec-out screencap -p > "$ART/screen-02-latched.png" || true
 
 echo "=== 9. LOCKING SCREEN (input keyevent 26) ==="
@@ -211,8 +114,7 @@ adb exec-out screencap -p > "$ART/screen-04-unlocked.png" || true
 adb shell run-as "$PKG" cat files/diagnostics.log > "$ART/diagnostics-after-unlock.log" || true
 
 echo "=== 13. Stopping latch cleanly ==="
-adb shell am startservice -a "$PKG.STOP_LATCH" "$PKG/.service.KeepAliveService" || true
-sleep 2
+python3 scripts/emulator_webview.py stop
 
 echo "=== 14. Verifying FGS, diagnostics, and uploaded clips ==="
 python3 - <<'PY'
