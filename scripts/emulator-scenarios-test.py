@@ -72,7 +72,10 @@ def unlock():
     if PIN_ENABLED:
         adb("shell", "input", "swipe", "540", "1800", "540", "600", "300", check=False)
         time.sleep(1)
-        adb("shell", "input", "text", PIN, check=False)
+        # Key events reach the keyguard PIN pad reliably; "input text" often does not.
+        for d in PIN:
+            adb("shell", "input", "keyevent", str(7 + int(d)), check=False)
+            time.sleep(0.3)
         adb("shell", "input", "keyevent", "66", check=False)
         time.sleep(1.5)
     adb("shell", "wm", "dismiss-keyguard", check=False)
